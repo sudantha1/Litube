@@ -279,6 +279,7 @@ class PlaybackEngine(
             .build()
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.ExperimentalApi::class)
     private val player: ExoPlayer = ExoPlayer.Builder(context)
         .setRenderersFactory(PlaybackRenderersFactory(context).setEnableDecoderFallback(true))
         .setTrackSelector(trackSelector)
