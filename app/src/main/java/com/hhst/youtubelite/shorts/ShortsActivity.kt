@@ -457,6 +457,10 @@ class ShortsActivity : ComponentActivity() {
                             onRetry = playerViewModel::onRetry,
                             onDetails = if (playerState.failureReport == null) null else playerViewModel::onErrorDetails,
                             onToggle = playerViewModel::onPlayPause,
+                            onDoubleTap = {
+                                if (state.ratings[itemId] != com.hhst.youtubelite.watch.domain.VideoRating.Like &&
+                                    itemId !in state.ratingsPending) shortsViewModel.onAction(ShortsAction.Like(itemId))
+                            },
                             onHoldStart = playerViewModel::onSpeedHoldStart,
                             onHoldEnd = playerViewModel::onSpeedHoldEnd,
                         ) {}
@@ -464,8 +468,8 @@ class ShortsActivity : ComponentActivity() {
                 },
                 // Surface resets and same-video recovery must not cover a real retained frame.
                 isVideoReady = { playerState.videoId == it && playerState.hasRenderedVideoFrame },
-                onSwipeStart = if (fixtures) null else playerViewModel::holdShortsForSwipe,
-                onSwipeCancel = if (fixtures) null else playerViewModel::resumeShortsAfterSwipe)
+                onSwipeStart = null,
+                onSwipeCancel = null)
             if (state.overlay is ShortsOverlay.Comments && activeComments != null) {
                 Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)).testTag("comments-panel-host")) {
                     CommentsPanel(

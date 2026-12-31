@@ -59,10 +59,12 @@ class ShortsMediaPreloader(
     private val demandFor: (String) -> PlaybackDemand? = { null },
 ) : ShortsPreloader {
     /** One audio head and one video head may overlap; retargets share this bound. */
-    private val networkPermit = Semaphore(2)
+    private val networkPermit = Semaphore(3)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
     private var job: Job? = null
+    private var aheadJob: Job? = null
+    @Volatile private var aheadTarget: String? = null
     @Volatile private var target: String? = null
     private val warmed = object : LinkedHashMap<String, Long>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > MAX_WARMED
@@ -79,6 +81,17 @@ class ShortsMediaPreloader(
             target = id
             val demand = demandFor(id)
             job = scope.launch { run(id, demand) }
+        }
+    }
+
+    override fun preloadAhead(videoId: String) {
+        val id = VideoId.parse(videoId) ?: return
+        synchronized(lock) {
+            if (id == target || id == aheadTarget) return
+            aheadJob?.cancel()
+            aheadTarget = id
+            val demand = demandFor(id)
+            aheadJob = scope.launch { run(id, demand) }
         }
     }
 
@@ -100,6 +113,9 @@ class ShortsMediaPreloader(
             job?.cancel()
             job = null
             target = null
+            aheadJob?.cancel()
+            aheadJob = null
+            aheadTarget = null
             warmed.clear()
         }
     }
@@ -329,7 +345,7 @@ class ShortsMediaPreloader(
         } finally {
             runCatching { source.close() }
             if (written > 0) synchronized(lock) {
-                if (target == videoId) warmed[videoId] = (warmed[videoId] ?: 0L) + written
+                if (target == videoId || aheadTarget == videoId) warmed[videoId] = (warmed[videoId] ?: 0L) + written
             }
         }
         return written
@@ -366,13 +382,13 @@ class ShortsMediaPreloader(
 
     companion object {
         /** Sized to cover the first rendered frames, not a fixed slice of media at any quality. */
-        const val HEAD_SECONDS = 2
+        const val HEAD_SECONDS = 4
         /** Warming is time-bounded: a byte budget cannot fit every link speed, so the budget is how long warming may own the pipe. */
-        const val WARM_TIME_MS = 2000L
+        const val WARM_TIME_MS = 4000L
         /** Playlist documents are not optional, so they get a wider bound than the media bytes. */
         const val PLAYLIST_TIME_MS = 4000L
-        const val TOTAL_BUDGET_BYTES = 4L * 1024 * 1024
-        const val PER_FORMAT_BUDGET_BYTES = 2L * 1024 * 1024
+        const val TOTAL_BUDGET_BYTES = 6L * 1024 * 1024
+        const val PER_FORMAT_BUDGET_BYTES = 3L * 1024 * 1024
         /** Check the time budget and foreground handover after each read on the same connection. */
         const val PREFETCH_READ_BYTES = 32 * 1024
         const val DEFAULT_MEDIA_BYTES = 256L * 1024

@@ -1,0 +1,51 @@
+name: MyTube APK
+
+on:
+  push:
+    branches: [master, mytube]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+          log-accepted-android-sdk-licenses: false
+      - uses: gradle/actions/setup-gradle@v6
+      # The same key on later runs lets a new APK install over the previous one.
+      - uses: actions/cache@v4
+        with:
+          path: ~/mytube-signing
+          key: mytube-signing-key-v1
+      - name: Build optimized release APK
+        run: >-
+          bash gradlew :app:assembleRelease --max-workers=2
+          -Pkotlin.compiler.execution.strategy=in-process
+          "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
+      - name: Sign APK
+        run: |
+          set -euo pipefail
+          mkdir -p ~/mytube-signing dist
+          key=~/mytube-signing/mytube.keystore
+          [ -f "$key" ] || keytool -genkeypair -keystore "$key" -storepass android -keypass android \
+            -alias mytube -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=MyTube"
+          apk=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks "$key" --ks-pass pass:android \
+            --key-pass pass:android --ks-key-alias mytube --out dist/MyTube.apk "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify dist/MyTube.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyTube-apk
+          path: dist/MyTube.apk
+          if-no-files-found: error

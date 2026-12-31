@@ -661,13 +661,14 @@ private fun rememberGestureCallbacks(
     fullscreenSwipe: FullscreenSwipeHandle?,
 ): GestureCallbacks {
     val haptic = com.hhst.youtubelite.ui.design.rememberHapticAction(com.hhst.youtubelite.core.HapticsController.Event.GESTURE_THRESHOLD)
-    return remember(callbacks, locked, fullscreen, zoom, fullscreenSwipe, haptic) {
+    val like = com.hhst.youtubelite.ui.design.LocalDoubleTapLike.current
+    return remember(callbacks, locked, fullscreen, zoom, fullscreenSwipe, haptic, like) {
     if (locked) {
         object : GestureCallbacks {
             override fun onTap() = Unit
         }
     } else {
-        ForwardingGestures(callbacks, fullscreen, zoom, fullscreenSwipe, haptic)
+        ForwardingGestures(callbacks, fullscreen, zoom, fullscreenSwipe, haptic, like)
     }
 }
 }
@@ -678,10 +679,11 @@ private class ForwardingGestures(
     private val zoom: VideoZoom,
     private val fullscreenSwipe: FullscreenSwipeHandle?,
     private val fullscreenHaptic: () -> Unit,
+    private val like: (() -> Unit)?,
 ) : GestureCallbacks {
     override fun onTap() = c.onToggleControls()
     override fun onDoubleTapSeek(offsetMs: Long) = c.onDoubleTapSeek(offsetMs)
-    override fun onDoubleTapCenter() = c.onPlayPause()
+    override fun onDoubleTapCenter() = like?.invoke() ?: c.onPlayPause()
     override fun onLongPressStart() = c.onSpeedHoldStart()
     override fun onLongPressEnd() = c.onSpeedHoldEnd()
     override fun onSeekPreview(offsetMs: Long) = c.onScrubPreview(offsetMs)

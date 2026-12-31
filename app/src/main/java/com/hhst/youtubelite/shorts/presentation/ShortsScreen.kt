@@ -105,12 +105,13 @@ private fun ShortsPager(items: List<ShortItem>, startItemId: String?, onAction: 
     // End-of-playback selection moves the visible page along with the engine.
     LaunchedEffect(state.currentItemId) {
         val index = items.indexOfFirst { it.id == state.currentItemId }
-        if (index >= 0 && index != pagerState.settledPage) pagerState.scrollToPage(index)
+        if (index >= 0 && index != pagerState.targetPage && !pagerState.isScrollInProgress) pagerState.scrollToPage(index)
     }
     // Keyed on the pager only: hydration and appends mutate `items`, and a
     // restart here would replay SelectItem for the settled page.
     LaunchedEffect(pagerState) {
-        snapshotFlow { pagerState.settledPage }.collect { page ->
+        // The target page is selected mid-swipe so it starts playing while still scrolling.
+        snapshotFlow { pagerState.targetPage }.collect { page ->
             currentItems.getOrNull(page)?.let { currentAction(ShortsAction.SelectItem(it.id)) }
             if (page >= currentItems.size - 3) currentAction(ShortsAction.LoadMore)
         }
@@ -136,11 +137,12 @@ private fun ShortsPager(items: List<ShortItem>, startItemId: String?, onAction: 
     // settled page only.
     VerticalPager(state = pagerState, key = { items[it].id }, beyondViewportPageCount = 1,
         modifier = Modifier.fillMaxSize().testTag("shorts-pager")) { page ->
-        ShortPage(items[page], onAction, if (page == pagerState.settledPage) videoContent else null,
-            showArtwork = videoContent == null,
-            videoReady = page == pagerState.settledPage && isVideoReady(items[page].id),
-            playbackControls = if (page == pagerState.settledPage) playbackControls?.let { controls ->
-                { id -> controls(id, !pagerState.isScrollInProgress && id == state.currentItemId) }
+        val selected = page == pagerState.targetPage
+        ShortPage(items[page], onAction, if (selected) videoContent else null,
+            showArtwork = true,
+            videoReady = selected && isVideoReady(items[page].id),
+            playbackControls = if (selected) playbackControls?.let { controls ->
+                { id -> controls(id, id == state.currentItemId) }
             } else null,
             rating = state.ratings[items[page].id] ?: com.hhst.youtubelite.watch.domain.VideoRating.None,
             subscribed = state.subscriptions[items[page].channelId] == true,
@@ -185,8 +187,9 @@ private fun ShortPage(item: ShortItem, onAction: (ShortsAction) -> Unit, videoCo
             .padding(end = 8.dp, bottom = minOf(76.dp, maxHeight / 5))
             .heightIn(max = (maxHeight - 48.dp).coerceAtLeast(0.dp)).verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
             RailAction(AppIcon.Like, stringResource(R.string.ui_like_1_s , item.title), item.likes,
-                tinted = rating == com.hhst.youtubelite.watch.domain.VideoRating.Like, pending = ratingPending,
-                onClick = { onAction(ShortsAction.Like(item.id)) })
+                // Turns red on tap; the write runs in the background and a failure reverts it.
+                tinted = (rating == com.hhst.youtubelite.watch.domain.VideoRating.Like) != ratingPending,
+                onClick = { if (!ratingPending) onAction(ShortsAction.Like(item.id)) })
             Spacer(Modifier.height(12.dp))
             RailAction(AppIcon.Comment, stringResource(R.string.ui_comments_for_1_s , item.title), item.comments, onClick = {
                 onAction(ShortsAction.OpenComments(item.id))

@@ -2412,7 +2412,7 @@ internal fun mediaBufferBudgetBytes(maxHeapBytes: Long): Int =
 /** Keep the time windows, but let the byte budget stop high-bitrate read-ahead. */
 @UnstableApi
 internal fun defaultLoadControl(): DefaultLoadControl = DefaultLoadControl.Builder()
-    .setBufferDurationsMs(50_000, 60_000, 500, 4_000)
+    .setBufferDurationsMs(50_000, 60_000, 250, 1_500)
     .setTargetBufferBytes(mediaBufferBudgetBytes(Runtime.getRuntime().maxMemory()))
     .setPrioritizeTimeOverSizeThresholds(false)
     .build()

@@ -607,8 +607,26 @@ class WatchActivity : com.hhst.youtubelite.player.PlaybackActivity(), com.hhst.y
                     onDismiss = playerViewModel::onMiniClose,
                     modifier = Modifier.then(if (panelsCover) Modifier.clearAndSetSemantics {} else Modifier),
                 ) {
+                    var likeBursts by androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
+                    // Center double tap on the video likes it, never un-likes it.
+                    val doubleTapLike: () -> Unit = {
+                        val current = watchViewModel.uiState.value
+                        val video = (current.content as? com.hhst.youtubelite.watch.domain.WatchContent.Ready)?.page?.video
+                        if (video != null && video.id == playerViewModel.uiState.value.videoId) {
+                            likeBursts++
+                            if (video.rating != com.hhst.youtubelite.watch.domain.VideoRating.Like && !current.actionPending) {
+                                watchViewModel.onAction(com.hhst.youtubelite.watch.domain.WatchAction.Like)
+                            }
+                        }
+                    }
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        com.hhst.youtubelite.ui.design.LocalDoubleTapLike provides doubleTapLike) {
                     WatchPlayer(Modifier.fillMaxSize(), { onBackPressedDispatcher.onBackPressed() }, pip, presentationState = miniHandoffState,
                         chromeAlpha = { watchPageAlpha(pageProgress()) })
+                    }
+                    Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                        com.hhst.youtubelite.ui.design.LikeBurst(likeBursts)
+                    }
                 }
                 if (state.searchOpen) Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
                     val query = state.draftQuery.trim()

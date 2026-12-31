@@ -537,9 +537,14 @@ private fun WatchActionBar(video: WatchVideo, pending: Boolean, pendingAction: W
             ).filter { !live || it.third != WatchAction.Report }.forEachIndexed { index, (icon, description, action) ->
                 WatchSlotButton(icon, description,
                     label = when (index) { 0 -> video.likeCount ?: video.likes.removeSuffix(" likes").takeIf { it.isNotBlank() }; 1 -> video.dislikeCount; else -> null },
-                    selected = (index == 0 && video.rating == VideoRating.Like) || (index == 1 && video.rating == VideoRating.Dislike),
+                    selected = when {
+                        index > 1 -> false
+                        pendingAction == WatchAction.Like -> index == 0 && video.rating != VideoRating.Like
+                        pendingAction == WatchAction.Dislike -> index == 1 && video.rating != VideoRating.Dislike
+                        else -> (index == 0 && video.rating == VideoRating.Like) || (index == 1 && video.rating == VideoRating.Dislike)
+                    },
                     enabled = index > 1 || !pending,
-                    pending = pendingAction == action,
+                    pending = index > 1 && pendingAction == action,
                     testTag = "watch-action-${listOf("like", "dislike", "download", "queue", "save", "open-with", "share", "report")[index]}",
                     onClick = { onAction(action) })
             }

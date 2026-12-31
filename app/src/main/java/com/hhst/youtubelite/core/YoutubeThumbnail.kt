@@ -45,6 +45,7 @@ object YoutubeThumbnail {
         // Clearing memory must also drop entries still owned by visible views.
         .weakReferencesEnabled(false).build()
     private lateinit var context: Context
+    @Volatile private var disk: ThumbnailDiskCache? = null
     private val imageLoader by lazy {
         ImageLoader.Builder(context).memoryCache(cache).diskCache(null)
             // Only bounded ByteArrays enter Coil. Never discover another network fetcher.
@@ -54,6 +55,7 @@ object YoutubeThumbnail {
     /** Keep the application context; the Coil pipeline itself is initialized on first use. */
     internal fun initialize(context: Context) {
         this.context = context.applicationContext
+        disk = context.applicationContext.cacheDir?.let { ThumbnailDiskCache(java.io.File(it, "thumbnails")) }
     }
 
     private data class Key(val url: String, val dimension: Int, val generation: Long)
@@ -85,6 +87,7 @@ object YoutubeThumbnail {
     fun clearMemory() = synchronized(requestLock) {
         generation.value++
         cache.clear()
+        disk?.clear()
         misses.clear()
         requests.clear()
     }
@@ -136,6 +139,18 @@ object YoutubeThumbnail {
         var success = false
         var mayRetry = false
         return try {
+            disk?.read(url)?.let { stored ->
+                decode(stored, maxDim)?.let { image ->
+                    synchronized(requestLock) {
+                        if (generation.value == requestGeneration) {
+                            cache[MemoryCache.Key(cacheKey(url, maxDim))] = MemoryCache.Value(image.asImage())
+                        }
+                    }
+                    reason = "disk"
+                    success = true
+                    return image
+                }
+            }
             repeat(2) { attempt ->
                 var retryable = false
                 val call = client.newCall(DiagnosticNetwork.tag(Request.Builder().url(url).build(), diagnostic))
@@ -156,6 +171,7 @@ object YoutubeThumbnail {
                             synchronized(requestLock) {
                                 if (generation.value == requestGeneration) {
                                     cache[MemoryCache.Key(cacheKey(url, maxDim))] = MemoryCache.Value(it.asImage())
+                                    disk?.write(url, bytes)
                                 }
                             }
                             success = true

@@ -48,10 +48,18 @@ internal fun ShortPlaybackControls(
     paused: Boolean = !playing,
     ready: Boolean = true,
     notice: String? = null,
+    onDoubleTap: () -> Unit = {},
     content: @Composable () -> Unit,
 ) {
     val buffering = loading || !ready
     val toggle by rememberUpdatedState(onToggle)
+    val doubleTap by rememberUpdatedState(onDoubleTap)
+    var likeBursts by remember { mutableStateOf(0) }
+    var spinnerVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(buffering, active) {
+        spinnerVisible = false
+        if (buffering && active) { kotlinx.coroutines.delay(400); spinnerVisible = true }
+    }
     val holdStart by rememberUpdatedState(onHoldStart)
     val holdEnd by rememberUpdatedState(onHoldEnd)
     val canHold by rememberUpdatedState(active && !buffering && error == null && notice == null)
@@ -99,7 +107,24 @@ internal fun ShortPlaybackControls(
                             }
                             true
                         }
-                        if (tap == true && canToggle) toggle()
+                        if (tap == true) {
+                            val second = withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) { awaitFirstDown() }
+                            if (second == null) {
+                                if (canToggle) toggle()
+                            } else {
+                                var moved = false
+                                do {
+                                    val change = awaitPointerEvent().changes.firstOrNull { it.id == second.id } ?: break
+                                    moved = moved || change.isConsumed ||
+                                        (change.position - second.position).getDistance() > viewConfiguration.touchSlop
+                                    if (!change.pressed && !moved) {
+                                        change.consume()
+                                        likeBursts++
+                                        doubleTap()
+                                    }
+                                } while (change.pressed)
+                            }
+                        }
                         if (tap == null && canHold) {
                             holding = true
                             holdStart()
@@ -118,6 +143,7 @@ internal fun ShortPlaybackControls(
                     }
                 }
             })
+        com.hhst.youtubelite.ui.design.LikeBurst(likeBursts, Modifier.align(Alignment.Center))
         if (holding && active) {
             Text(stringResource(R.string.speed_hold_2x), color = Color.White,
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 64.dp)
@@ -129,7 +155,7 @@ internal fun ShortPlaybackControls(
         } else if (notice != null && active) {
             Text(notice, color = Color.White, textAlign = TextAlign.Center,
                 modifier = Modifier.align(Alignment.Center).padding(24.dp).testTag("short-access-notice"))
-        } else if (buffering && active) {
+        } else if (spinnerVisible && buffering && active) {
             CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp,
                 modifier = Modifier.align(Alignment.Center).size(24.dp).testTag("short-buffering"))
         } else if (pauseVisible && active && paused && !buffering) {
