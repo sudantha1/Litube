@@ -144,8 +144,11 @@ class WatchViewModel(
         }
     }
 
-    fun selectVideo(id: String, provisional: WatchProvisional? = null) {
+    fun selectVideo(id: String, provisional: WatchProvisional? = null, deferLoad: Boolean = false) {
         if (id == uiState.value.videoId) return
+        loadJob?.cancel()
+        relatedJob?.cancel()
+        avatarJob?.cancel()
         voteJob?.cancel()
         actionJob?.cancel()
         feedbackJob?.cancel()
@@ -160,8 +163,13 @@ class WatchViewModel(
         overlay(WatchOverlay.None)
         _state.value = WatchUiState(videoId = id, live = saveRepository != null, provisional = provisional)
         persistOverlay(WatchOverlay.None)
-        load()
-        flags?.let { refreshVoteCounts(it.first, it.second) }
+        if (deferLoad) {
+            loadsEnabled = false
+            voteFlags = flags
+        } else {
+            load()
+            flags?.let { refreshVoteCounts(it.first, it.second) }
+        }
     }
 
     fun refreshVoteCounts(showLikes: Boolean, showDislikes: Boolean) {

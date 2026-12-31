@@ -131,6 +131,8 @@ class YoutubeExtractionHost(
         return created
     }
 
+    private val noRedirectHttp = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
+
     private fun transport(): ExtractionTransport = object : ExtractionTransport {
         override fun get(context: ExtractionContext, url: String, headers: Map<String, List<String>>) =
             exchange(context, "GET", url, headers, null)
@@ -152,9 +154,8 @@ class YoutubeExtractionHost(
                 val type = headers.entries.firstOrNull { it.key.equals("Content-Type", true) }?.value?.firstOrNull()
                 builder.post(body.toRequestBody(type?.let { runCatching { it.toMediaType() }.getOrNull() }))
             } else builder.get()
-            val client = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
             val request = builder.build()
-            val call = client.newCall(ExtractionDiagnostics.diagnosticContext(context)
+            val call = noRedirectHttp.newCall(ExtractionDiagnostics.diagnosticContext(context)
                 ?.let { DiagnosticNetwork.tag(request, it) } ?: request)
             val requestStarted = System.nanoTime()
             val remaining = minOf(context.remainingMillis().coerceAtLeast(0), 10_000)

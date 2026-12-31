@@ -110,7 +110,14 @@ val appModule = module {
         }
     }
     single {
+        val dispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 12
+        }
         DiagnosticNetwork.install(OkHttpClient.Builder())
+            .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .dispatcher(dispatcher)
+            .retryOnConnectionFailure(true)
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
@@ -279,6 +286,11 @@ val appModule = module {
                 else get<com.hhst.youtubelite.data.media.ContentRepositories>().watch.watch(id).related
                 .firstOrNull { it.id != id }?.id },
             reporting = get(),
+            prewarmNext = { id ->
+                if (!com.hhst.youtubelite.data.media.ContentSource.fixtures) {
+                    get<com.hhst.youtubelite.shorts.data.ShortsMediaPreloader>().preload(id)
+                }
+            },
         )
     }
 

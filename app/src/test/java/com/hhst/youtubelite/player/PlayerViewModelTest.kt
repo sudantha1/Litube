@@ -279,6 +279,7 @@ class PlayerViewModelTest {
         identity: Flow<Long>? = null,
         ownerProvider: (() -> QueueOwner)? = null,
         dlna: DlnaController? = null,
+        prewarmNext: ((String) -> Unit)? = null,
         nextVideo: (suspend (String) -> String?)? = null,
     ) {
         engine = FakeEngine()
@@ -288,9 +289,9 @@ class PlayerViewModelTest {
         queue = if (ownerProvider != null) QueueRepository(cache, ownerProvider) else QueueRepository(cache)
         preferences = ExtensionManager(MemoryPrefStore())
         viewModel = if (identity == null) {
-            PlayerViewModel(engine, queue, preferences, cache, cast, dlna = dlna, nextVideo = nextVideo)
+            PlayerViewModel(engine, queue, preferences, cache, cast, dlna = dlna, nextVideo = nextVideo, prewarmNext = prewarmNext)
         } else {
-            PlayerViewModel(engine, queue, preferences, cache, cast, dlna = dlna, nextVideo = nextVideo, identityChanges = identity)
+            PlayerViewModel(engine, queue, preferences, cache, cast, dlna = dlna, nextVideo = nextVideo, identityChanges = identity, prewarmNext = prewarmNext)
         }
     }
 
@@ -1046,6 +1047,33 @@ class PlayerViewModelTest {
         assertTrue(engine.outputVisible)
     }
 
+    @Test fun watchPrewarmsNextVideoOnlyAfterFirstFrameAndDedupes() = runTest {
+        val prewarmed = mutableListOf<String>()
+        bindViewModel(
+            nextVideo = { "ccccccccccc" },
+            prewarmNext = { prewarmed += it },
+        )
+        viewModel.openVideo(watchId)
+        engine.settle(watchId)
+        runCurrent()
+        assertTrue("Next video must not prewarm before current video renders its first frame", prewarmed.isEmpty())
+
+        engine.renderFirstFrame(watchId)
+        runCurrent()
+        assertEquals(listOf("ccccccccccc"), prewarmed)
+
+        // Repeated snapshots for the same (current, next) pair must not re-trigger prewarming.
+        engine.renderFirstFrame(watchId, positionMs = 5_000L)
+        runCurrent()
+        assertEquals(listOf("ccccccccccc"), prewarmed)
+
+        // Live streams must not prewarm a next video.
+        viewModel.openVideo(shortsId)
+        engine.renderFirstFrame(shortsId, isLive = true)
+        runCurrent()
+        assertEquals(listOf("ccccccccccc"), prewarmed)
+    }
+
     /** Records playback commands; only [settle] marks the snapshot prepared so recast waiters resume when the test decides. */
     private class FakeEngine : PlaybackApi {
         private val _snapshot = MutableStateFlow(PlaybackSnapshot())
@@ -1080,6 +1108,22 @@ class PlayerViewModelTest {
                 videoId = videoId,
                 positionMs = positionMs,
                 prepared = true,
+                error = null,
+                failureReport = null,
+                isPlaying = true,
+                userWantsPlay = true,
+                ended = false,
+            )
+        }
+
+        fun renderFirstFrame(videoId: String, positionMs: Long = 1_000L, isLive: Boolean = false) {
+            _snapshot.value = _snapshot.value.copy(
+                videoId = videoId,
+                positionMs = positionMs,
+                prepared = true,
+                firstFrameRendered = true,
+                hasRenderedVideoFrame = true,
+                isLive = isLive,
                 error = null,
                 failureReport = null,
                 isPlaying = true,

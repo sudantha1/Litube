@@ -1,4 +1,7 @@
-@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@file:androidx.annotation.OptIn(
+    androidx.media3.common.util.UnstableApi::class,
+    androidx.media3.common.util.ExperimentalApi::class,
+)
 
 package com.hhst.youtubelite.player.engine
 
@@ -20,6 +23,15 @@ import java.nio.ByteOrder
 
 /** Retains the platform decoder and Opus preroll while avoiding decode of whole old DASH chunks. */
 internal open class PlaybackRenderersFactory(context: Context) : DefaultRenderersFactory(context) {
+    init {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            forceEnableMediaCodecAsynchronousQueueing()
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            experimentalSetEnableMediaCodecBufferDecodeOnlyFlag(true)
+        }
+    }
+
     override fun buildAudioRenderers(
         context: Context, extensionRendererMode: Int, mediaCodecSelector: MediaCodecSelector,
         enableDecoderFallback: Boolean, audioSink: AudioSink, eventHandler: Handler,

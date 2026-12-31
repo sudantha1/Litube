@@ -45,6 +45,7 @@ class YoutubeHttpDataSource private constructor(
     private val planResolver: ((String) -> MediaRequestPlan?)?,
     private val openTimeoutMs: Long,
     private val onSlowInitialRead: (() -> Unit)?,
+    private val streamPool: SequentialRangeStreamPool?,
 ) : BaseDataSource(true), HttpDataSource {
 
     private val requestProperties = HttpDataSource.RequestProperties()
@@ -58,11 +59,15 @@ class YoutubeHttpDataSource private constructor(
     private var activePlan: MediaRequestPlan? = null
     private var windowRead = 0L
     private var windowLimit = 0L
+    private var requestedWindow = -1L
     private var expectedWindow = -1L
     @Volatile private var activeCall: Call? = null
     private var effectiveRange = MediaRange.NONE
     /** True when this [open] put `&range=` on the request that produced [response]. */
     private var rangeQueryApplied = false
+    /** True when this [open] adopted an already-open stream from [streamPool]. */
+    private var adoptedFromPool = false
+    private var readError = false
 
     override fun getUri(): Uri? =
         response?.request?.url?.toString()?.let(Uri::parse)
@@ -90,6 +95,9 @@ class YoutubeHttpDataSource private constructor(
         bytesRead = 0
         bytesToRead = 0
         windowRead = 0
+        requestedWindow = -1L
+        adoptedFromPool = false
+        readError = false
         activePlan = planResolver?.invoke(dataSpec.uri.toString()) ?: inheritedPlan ?: mediaRequests?.plan(dataSpec.uri.toString())
         rangeQueryApplied = false
         transferInitializing(dataSpec)
@@ -106,6 +114,37 @@ class YoutubeHttpDataSource private constructor(
             }
         }
 
+        val parked = tryAdoptParked(dataSpec)
+        if (parked != null) {
+            response = parked.response
+            inputStream = parked.inputStream
+            activeCall = parked.call
+            responseCode = parked.responseCode
+            activePlan = parked.plan
+            windowRead = parked.windowRead
+            windowLimit = parked.windowLimit
+            requestedWindow = parked.requestedWindow
+            expectedWindow = parked.expectedWindow
+            effectiveRange = MediaRange.QUERY
+            rangeQueryApplied = true
+            adoptedFromPool = true
+            val total = parked.plan.resourceLength.takeIf { it > 0 }
+            bytesToRead = when {
+                dataSpec.length != LENGTH_UNSET && total != null ->
+                    minOf(dataSpec.length, (total - dataSpec.position).coerceAtLeast(0))
+                dataSpec.length != LENGTH_UNSET -> dataSpec.length
+                total != null -> (total - dataSpec.position).coerceAtLeast(0)
+                else -> LENGTH_UNSET
+            }
+            opened = true
+            transferStarted(dataSpec)
+            return bytesToRead
+        }
+
+        return openFresh(dataSpec, emitTransferStarted = true)
+    }
+
+    private fun openFresh(dataSpec: DataSpec, emitTransferStarted: Boolean): Long {
         val resp = try {
             makeConnection(dataSpec).also { response = it }
         } catch (e: IOException) {
@@ -124,7 +163,7 @@ class YoutubeHttpDataSource private constructor(
                 val documentSize = HttpUtil.getDocumentSize(resp.header("Content-Range"))
                 if (dataSpec.position == documentSize) {
                     opened = true
-                    transferStarted(dataSpec)
+                    if (emitTransferStarted) transferStarted(dataSpec)
                     resp.close()
                     return 0L
                 }
@@ -221,7 +260,7 @@ class YoutubeHttpDataSource private constructor(
         }
 
         opened = true
-        transferStarted(dataSpec)
+        if (emitTransferStarted) transferStarted(dataSpec)
 
         try {
             skipFully(bytesToSkip, dataSpec)
@@ -236,10 +275,39 @@ class YoutubeHttpDataSource private constructor(
         return bytesToRead
     }
 
+    private fun tryAdoptParked(spec: DataSpec): SequentialRangeStreamPool.Parked? {
+        val pool = streamPool ?: return null
+        val plan = activePlan ?: return null
+        if (spec.customData is PrefetchDeadline) return null
+        if (!rangeParameterEnabled || spec.uri.encodedPath?.startsWith("/videoplayback") != true) return null
+        val requests = mediaRequests ?: return null
+        if (!requests.isCurrent(plan) || plan.expiresAtMillis <= System.currentTimeMillis()) return null
+        return pool.take(spec.uri.toString(), plan.session.key, spec.position)
+    }
+
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         try {
             return readInternal(buffer, offset, length)
         } catch (e: IOException) {
+            if (adoptedFromPool && bytesRead == 0L && dataSpec != null) {
+                // Transparently recover if a parked HTTP stream went stale before delivering any bytes.
+                adoptedFromPool = false
+                try { inputStream?.close() } catch (_: IOException) {}
+                inputStream = null
+                closeQuietly()
+                windowRead = 0
+                try {
+                    openFresh(dataSpec!!, emitTransferStarted = false)
+                    return readInternal(buffer, offset, length)
+                } catch (retryError: IOException) {
+                    readError = true
+                    if (retryError is HttpDataSource.HttpDataSourceException) throw retryError
+                    throw HttpDataSource.HttpDataSourceException.createForIOException(
+                        retryError, dataSpec!!, HttpDataSource.HttpDataSourceException.TYPE_READ,
+                    )
+                }
+            }
+            readError = true
             throw HttpDataSource.HttpDataSourceException.createForIOException(
                 e, dataSpec!!, HttpDataSource.HttpDataSourceException.TYPE_READ,
             )
@@ -247,6 +315,44 @@ class YoutubeHttpDataSource private constructor(
     }
 
     override fun close() {
+        val spec = dataSpec
+        val plan = activePlan
+        val resp = response
+        val stream = inputStream
+        val call = activeCall
+        val canPark = streamPool != null && !readError && opened &&
+            spec != null && spec.customData !is PrefetchDeadline &&
+            plan != null && effectiveRange == MediaRange.QUERY &&
+            bytesToRead != LENGTH_UNSET && bytesRead == bytesToRead &&
+            windowLimit > windowRead && resp != null && stream != null &&
+            call != null && !call.isCanceled() &&
+            mediaRequests?.isCurrent(plan) != false &&
+            plan.expiresAtMillis > System.currentTimeMillis()
+        if (canPark) {
+            val nextPosition = spec!!.position + bytesRead
+            val parked = SequentialRangeStreamPool.Parked(
+                url = spec.uri.toString(),
+                sessionKey = plan!!.session.key,
+                nextPosition = nextPosition,
+                response = resp!!,
+                inputStream = stream!!,
+                call = call!!,
+                responseCode = responseCode,
+                windowRead = windowRead,
+                windowLimit = windowLimit,
+                requestedWindow = requestedWindow,
+                expectedWindow = expectedWindow,
+                plan = plan,
+            )
+            inputStream = null
+            response = null
+            activeCall = null
+            opened = false
+            adoptedFromPool = false
+            transferEnded()
+            streamPool!!.park(parked)
+            return
+        }
         activeCall?.cancel()
         try {
             inputStream?.close()
@@ -254,6 +360,7 @@ class YoutubeHttpDataSource private constructor(
         } finally {
             inputStream = null
             closeQuietly()
+            adoptedFromPool = false
             if (opened) {
                 opened = false
                 transferEnded()
@@ -311,6 +418,24 @@ class YoutubeHttpDataSource private constructor(
     private fun resolveRedirect(baseUrl: String, location: String): String? =
         baseUrl.toHttpUrlOrNull()?.resolve(location.trim())?.toString()
 
+    private fun coalescedFetchLength(
+        url: String,
+        plan: MediaRequestPlan,
+        range: MediaRange,
+        position: Long,
+        length: Long,
+    ): Long {
+        if (streamPool == null || range != MediaRange.QUERY || plan.range != MediaRange.QUERY || length <= 0L) return length
+        if (dataSpec?.customData is PrefetchDeadline) return length
+        val knownTotal = plan.resourceLength.takeIf { it > 0L }
+            ?: com.hhst.youtubelite.downloader.net.DownloadBitrate.queryParam(url, "clen")?.toLongOrNull()?.takeIf { it > 0L }
+            ?: return length
+        val available = (knownTotal - position).coerceAtLeast(0L)
+        if (available <= 0L) return length
+        val minWindow = if (position == 0L) INITIAL_COALESCE_BYTES else SEGMENT_COALESCE_BYTES
+        return minOf(maxOf(length, minWindow).coerceAtMost(plan.chunkLimit), available)
+    }
+
     private fun execute(
         url: String,
         method: Int,
@@ -331,7 +456,18 @@ class YoutubeHttpDataSource private constructor(
                 }
                 effectiveRange = range
                 rangeQueryApplied = range == MediaRange.QUERY
-                return executeCall(mediaRequests.build(url, plan, position, length, requestParameters, range))
+                val fetchLength = coalescedFetchLength(url, plan, range, position, length)
+                requestedWindow = if (range == MediaRange.NONE) {
+                    -1L
+                } else {
+                    var limit = if (fetchLength < 0) plan.chunkLimit else minOf(fetchLength, plan.chunkLimit)
+                    if (plan.resourceLength > 0) limit = minOf(limit, (plan.resourceLength - position).coerceAtLeast(0))
+                    limit
+                }
+                return executeCall(
+                    mediaRequests.build(url, plan, position, fetchLength, requestParameters, range),
+                    coalesced = fetchLength > length && length > 0L,
+                )
             }
             val builder = Request.Builder().url(url).header("User-Agent", userAgent)
             requestParameters.filterKeys { it.lowercase() !in setOf("cookie", "authorization") }.forEach { (k, v) -> builder.header(k, v) }
@@ -366,21 +502,22 @@ class YoutubeHttpDataSource private constructor(
         }
     }
 
-    private fun executeCall(request: Request): Response {
+    private fun executeCall(request: Request, coalesced: Boolean = false): Response {
         val joinWait = dataSpec?.customData as? ManifestJoinWait
         val customData = if (joinWait != null) joinWait.customData else dataSpec?.customData
         val diagnostic = customData as? DiagnosticContext
         val tagged = if (diagnostic != null) DiagnosticNetwork.tag(request, diagnostic) else request
         val call = callFactory.newCall(tagged)
         // A tiny DASH init/index read cannot progress while its TLS handshake hangs:
-        // bound only these initial reads; ordinary chunks keep their full budget.
-        // Legacy sources without a plan obey the same transport bound.
+        // bound only uncoalesced initial reads with a whole-call deadline; coalesced reads
+        // still get the same 6 s open/header deadline via MediaOpenTimeout without cutting off
+        // the prefetched media tail on slower links.
         val spec = dataSpec
+        val prefetchDeadline = customData as? PrefetchDeadline
         val initialRead = spec != null && spec.position == 0L && spec.length in 1L..65_536L
-        if (initialRead) {
+        if (initialRead && !coalesced) {
             call.timeout().timeout(6_000L, TimeUnit.MILLISECONDS)
         }
-        val prefetchDeadline = customData as? PrefetchDeadline
         if (prefetchDeadline != null) {
             val remaining = prefetchDeadline.elapsedRealtimeMs - SystemClock.elapsedRealtime()
             if (remaining <= 0) throw InterruptedIOException("PREFETCH_DEADLINE")
@@ -410,7 +547,8 @@ class YoutubeHttpDataSource private constructor(
         val plan = activePlan
         if (plan != null && effectiveRange != MediaRange.NONE && windowRead >= windowLimit) {
             // A short window with no proven total is the final query-cropped view.
-            if (bytesToRead == LENGTH_UNSET && windowLimit < plan.chunkLimit) return C.RESULT_END_OF_INPUT
+            val targetWindow = if (requestedWindow > 0L) requestedWindow else plan.chunkLimit
+            if (bytesToRead == LENGTH_UNSET && windowLimit < targetWindow) return C.RESULT_END_OF_INPUT
             inputStream?.close(); response?.close()
             val original = requireNotNull(dataSpec)
             val position = original.position + bytesRead
@@ -458,10 +596,16 @@ class YoutubeHttpDataSource private constructor(
         private var rnParameterEnabled = false
         private var openTimeoutMs = 6_000L
         private var onSlowInitialRead: (() -> Unit)? = null
+        private var streamPool: SequentialRangeStreamPool? = null
+        private var preconfiguredClient = false
 
         fun setSlowInitialReadListener(value: (() -> Unit)?) = apply { onSlowInitialRead = value }
 
         fun setOpenTimeoutMs(value: Long) = apply { require(value > 0); openTimeoutMs = value }
+
+        internal fun setSequentialRangePool(pool: SequentialRangeStreamPool?) = apply { streamPool = pool }
+
+        internal fun setPreconfiguredCallFactory(value: Boolean) = apply { preconfiguredClient = value }
 
         // Required by the Factory interface but unused: every request's headers
         // come from DataSpec.httpRequestHeaders, so factory-level defaults have
@@ -488,7 +632,8 @@ class YoutubeHttpDataSource private constructor(
 
         override fun createDataSource(): YoutubeHttpDataSource = YoutubeHttpDataSource(
             sharedCallFactory(), rangeParameterEnabled,
-            rnParameterEnabled, userAgent, mediaRequests, inheritedPlan, planResolver, openTimeoutMs, onSlowInitialRead,
+            rnParameterEnabled, userAgent, mediaRequests, inheritedPlan, planResolver, openTimeoutMs,
+            onSlowInitialRead, streamPool,
         )
 
         @Volatile
@@ -496,6 +641,7 @@ class YoutubeHttpDataSource private constructor(
 
         /** One OkHttp client per factory so chunk loads share the connection pool. */
         private fun sharedCallFactory(): Call.Factory {
+            if (preconfiguredClient) return callFactory
             timedCallFactory?.let { return it }
             synchronized(this) {
                 timedCallFactory?.let { return it }
@@ -518,6 +664,10 @@ class YoutubeHttpDataSource private constructor(
         private val REDIRECT_CODES_GET_FALLBACK = setOf(300, 301, 302, 303)
         /** media3's C.LENGTH_UNSET is the int -1; this is the long form used by DataSpec lengths. */
         private const val LENGTH_UNSET: Long = C.LENGTH_UNSET.toLong()
+        /** Initial DASH read covers init + sidx + first media chunk in one HTTP round-trip. */
+        internal const val INITIAL_COALESCE_BYTES = 512L * 1024
+        /** Subsequent contiguous DASH segments coalesce into 1 MiB windows to eliminate per-segment RTTs. */
+        internal const val SEGMENT_COALESCE_BYTES = 1024L * 1024
 
         internal fun skipBytesOnOpen(
             responseCode: Int,
@@ -527,5 +677,102 @@ class YoutubeHttpDataSource private constructor(
             if (responseCode == 200 && position != 0L && !rangeQueryApplied) return position
             return 0L
         }
+    }
+}
+
+/**
+ * Bounded, idle-reaped handoff pool for contiguous DASH `range=` streams.
+ * Keeps at most [MAX_PARKED] live HTTP streams (video + audio) briefly across adjacent
+ * ExoPlayer `close()` -> `open(nextPosition)` boundaries so init, sidx, and sequential
+ * segments stream continuously without extra HTTP round-trips.
+ */
+internal class SequentialRangeStreamPool(
+    private val idleTimeoutMs: Long = IDLE_TIMEOUT_MS,
+    private val clockMs: () -> Long = SystemClock::elapsedRealtime,
+) {
+    internal class Parked(
+        val url: String,
+        val sessionKey: String,
+        val nextPosition: Long,
+        val response: Response,
+        val inputStream: InputStream,
+        val call: Call,
+        val responseCode: Int,
+        val windowRead: Long,
+        val windowLimit: Long,
+        val requestedWindow: Long,
+        val expectedWindow: Long,
+        val plan: MediaRequestPlan,
+        var parkedAtMs: Long = 0L,
+        var cleanup: java.util.concurrent.ScheduledFuture<*>? = null,
+    ) {
+        fun closeQuietly() {
+            cleanup?.cancel(false)
+            cleanup = null
+            runCatching { call.cancel() }
+            runCatching { inputStream.close() }
+            runCatching { response.close() }
+        }
+    }
+
+    private val entries = LinkedHashMap<String, Parked>(4, 0.75f, true)
+
+    fun take(url: String, sessionKey: String, position: Long): Parked? {
+        val now = clockMs()
+        var stale: Parked? = null
+        val matched = synchronized(entries) {
+            val existing = entries.remove(url) ?: return@synchronized null
+            if (existing.sessionKey == sessionKey &&
+                existing.nextPosition == position &&
+                now - existing.parkedAtMs <= idleTimeoutMs &&
+                !existing.call.isCanceled()
+            ) {
+                existing.cleanup?.cancel(false)
+                existing.cleanup = null
+                existing
+            } else {
+                stale = existing
+                null
+            }
+        }
+        stale?.closeQuietly()
+        return matched
+    }
+
+    fun park(entry: Parked) {
+        entry.parkedAtMs = clockMs()
+        val evicted = mutableListOf<Parked>()
+        synchronized(entries) {
+            entries.remove(entry.url)?.let { evicted += it }
+            entries[entry.url] = entry
+            entry.cleanup = reaper.schedule({ evictIfSame(entry.url, entry) }, idleTimeoutMs, TimeUnit.MILLISECONDS)
+            while (entries.size > MAX_PARKED) {
+                val eldestKey = entries.keys.first()
+                entries.remove(eldestKey)?.let { evicted += it }
+            }
+        }
+        evicted.forEach(Parked::closeQuietly)
+    }
+
+    fun evictAll() {
+        val toClose = synchronized(entries) {
+            entries.values.toList().also { entries.clear() }
+        }
+        toClose.forEach(Parked::closeQuietly)
+    }
+
+    private fun evictIfSame(url: String, target: Parked) {
+        val removed = synchronized(entries) {
+            if (entries[url] === target) entries.remove(url) else null
+        }
+        removed?.closeQuietly()
+    }
+
+    private companion object {
+        const val MAX_PARKED = 2
+        const val IDLE_TIMEOUT_MS = 4_000L
+        val reaper = java.util.concurrent.ScheduledThreadPoolExecutor(1) { task ->
+            Thread(task, "youtube-range-pool-reaper").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
     }
 }

@@ -337,6 +337,31 @@ class ShortsViewModelTest {
         }
     }
 
+    @Test fun preloadNextQueuesTwoUpcomingShortsInOrder() = runTest {
+        val queued = mutableListOf<List<String>>()
+        val preloader = object : com.hhst.youtubelite.shorts.data.ShortsPreloader {
+            override fun preload(videoId: String?) {
+                if (videoId != null) queued += listOf(videoId)
+            }
+            override fun preloadQueue(videoIds: List<String>) {
+                queued += videoIds
+            }
+            override fun select(videoId: String) = Unit
+            override fun cancel() = Unit
+        }
+        val vm = ShortsViewModel(FixtureShortsRepository(), SavedStateHandle(), ShortsScenario.Content, "short-1", preloader = preloader)
+        advanceUntilIdle()
+        assertTrue("Preloading should wait until the current Short renders", queued.isEmpty())
+        vm.onPlaybackReady("short-1")
+        advanceUntilIdle()
+        assertEquals(listOf("short-2", "short-3"), queued.last())
+
+        vm.onAction(ShortsAction.SelectItem("short-4"))
+        vm.onPlaybackReady("short-4")
+        advanceUntilIdle()
+        assertEquals(listOf("short-5", "short-6"), queued.last())
+    }
+
     private class NoopActions : com.hhst.youtubelite.watch.domain.VideoActions {
         override suspend fun rate(videoId: String, rating: com.hhst.youtubelite.watch.domain.VideoRating, previous: com.hhst.youtubelite.watch.domain.VideoRating) {}
         override suspend fun subscribe(channelId: String, subscribed: Boolean) {}
