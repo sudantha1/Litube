@@ -327,21 +327,10 @@ class WatchActivity : com.hhst.youtubelite.player.PlaybackActivity(), com.hhst.y
             (application as com.hhst.youtubelite.App).startMediaRuntime()
             playerViewModel.openVideo(watchViewModel.uiState.value.videoId,
                 if (savedInstanceState == null) intent.startSecondsExtra() else null)
-            lifecycleScope.launch {
-                repeatOnLifecycle(Lifecycle.State.STARTED) {
-                    // Let initial media IO settle before optional page/comments/vote reads.
-                    // A terminal error releases data immediately; automatic recovery stays loading.
-                    // Stalls retain the bounded wait, and explicit page actions can start sooner.
-                    kotlinx.coroutines.withTimeoutOrNull(3_000) {
-                        playerViewModel.uiState.first {
-                            it.videoId == videoId && (it.firstFrameRendered || it.error != null && !it.loading)
-                        }
-                    }
-                    watchViewModel.startLoading()
-                    commentsViewModel.startLoading()
-                    kotlinx.coroutines.awaitCancellation()
-                }
-            }
+            // Let initial media IO settle before optional page/comments/vote reads.
+            // A terminal error releases data immediately; automatic recovery stays loading.
+            // Stalls retain the bounded wait, and explicit page actions can start sooner.
+            scheduleDeferredPageLoads(videoId)
             // Progress reporting is session-owned (PlaybackWatchReporting): this activity only
             // publishes the loaded page's metadata, so reporting keeps running after the
             // activity stops while playback continues in PiP or the mini player.
@@ -666,6 +655,24 @@ class WatchActivity : com.hhst.youtubelite.player.PlaybackActivity(), com.hhst.y
         }
     }
 
+    private var deferredPageLoadJob: kotlinx.coroutines.Job? = null
+
+    private fun scheduleDeferredPageLoads(videoId: String) {
+        deferredPageLoadJob?.cancel()
+        deferredPageLoadJob = lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                kotlinx.coroutines.withTimeoutOrNull(2_500) {
+                    playerViewModel.uiState.first {
+                        it.videoId == videoId && (it.firstFrameRendered || it.error != null && !it.loading)
+                    }
+                }
+                watchViewModel.startLoading()
+                commentsViewModel.startLoading()
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -677,9 +684,10 @@ class WatchActivity : com.hhst.youtubelite.player.PlaybackActivity(), com.hhst.y
         transitionVersion++
         val id = intent.getStringExtra(EXTRA_VIDEO_ID) ?: playerViewModel.uiState.value.videoId ?: return
         val provisional = com.hhst.youtubelite.watch.domain.WatchProvisionalStore.consume(id)
-        watchViewModel.selectVideo(id, provisional)
-        commentsViewModel.selectVideo(id)
         if (!fixtures) playerViewModel.openVideo(id, intent.startSecondsExtra())
+        watchViewModel.selectVideo(id, provisional, deferLoad = !fixtures)
+        commentsViewModel.selectVideo(id, deferLoad = !fixtures)
+        if (!fixtures) scheduleDeferredPageLoads(id)
     }
 
     override fun onResume() {

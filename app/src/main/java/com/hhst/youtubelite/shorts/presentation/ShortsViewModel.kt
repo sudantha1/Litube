@@ -250,7 +250,10 @@ class ShortsViewModel(
         val id = readyItemId?.takeIf { it == state.currentItemId } ?: return
         val items = (state.content as? ShortsContent.Ready)?.page?.items ?: return
         val index = items.indexOfFirst { it.id == id }
-        if (index >= 0) items.getOrNull(index + 1)?.id?.let { preloader?.preload(it) }
+        if (index >= 0) {
+            val upcoming = items.drop(index + 1).take(MEDIA_LOOKAHEAD).map { it.id }
+            if (upcoming.isNotEmpty()) preloader?.preloadQueue(upcoming)
+        }
         if (index < 0) return
         val request = generation
         // Only after a real frame: two bounded metadata reads overlap the current
@@ -329,6 +332,7 @@ class ShortsViewModel(
     private companion object {
         const val UNCONFIRMED = "The server did not confirm this change. Please refresh before trying again."
         const val MAX_DETAILS = 24
+        const val MEDIA_LOOKAHEAD = 2
         const val METADATA_LOOKAHEAD = 2
         const val MAX_HYDRATION_STATES = 96
         const val MAX_HYDRATION_ATTEMPTS = 2

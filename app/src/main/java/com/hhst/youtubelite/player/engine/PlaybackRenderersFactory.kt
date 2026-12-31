@@ -20,6 +20,13 @@ import java.nio.ByteOrder
 
 /** Retains the platform decoder and Opus preroll while avoiding decode of whole old DASH chunks. */
 internal open class PlaybackRenderersFactory(context: Context) : DefaultRenderersFactory(context) {
+    init {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            forceEnableMediaCodecAsynchronousQueueing()
+        }
+        experimentalSetEnableMediaCodecBufferDecodeOnlyFlag(true)
+    }
+
     override fun buildAudioRenderers(
         context: Context, extensionRendererMode: Int, mediaCodecSelector: MediaCodecSelector,
         enableDecoderFallback: Boolean, audioSink: AudioSink, eventHandler: Handler,

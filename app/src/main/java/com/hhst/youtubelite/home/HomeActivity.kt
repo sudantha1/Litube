@@ -145,7 +145,7 @@ class HomeActivity : com.hhst.youtubelite.ui.ContentActivity() {
                                     val page = sources.shortsEntry.prepare() ?: return@collectLatest
                                     kotlinx.coroutines.delay((mediaAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0))
                                     page.items.firstOrNull()?.id?.let { id ->
-                                        org.koin.java.KoinJavaComponent.getKoin().get<com.hhst.youtubelite.shorts.data.ShortsMediaPreloader>().preload(id)
+                                        org.koin.java.KoinJavaComponent.getKoin().get<com.hhst.youtubelite.shorts.data.ShortsMediaPreloader>().enqueueIfIdle(id)
                                     }
                                 } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
                                 catch (_: Exception) { /* Speculation must not fail home. */ }

@@ -888,4 +888,21 @@ class WatchViewModelTest {
         advanceUntilIdle()
         assertNull(vm.uiState.value.provisional)
     }
+
+    @Test fun selectVideoWithDeferLoadWaitsForStartLoading() = runTest {
+        val reads = mutableListOf<String>()
+        val vm = WatchViewModel(repository { id -> reads += id; FixtureWatchRepository.samplePage(id) },
+            SavedStateHandle(), "bunny")
+        advanceUntilIdle()
+        assertEquals(listOf("bunny"), reads)
+
+        vm.selectVideo("sintel", provisional = WatchProvisional(videoId = "sintel", title = "Next video"), deferLoad = true)
+        advanceUntilIdle()
+        assertEquals("Deferred switch must not fetch /next before playback renders", listOf("bunny"), reads)
+        assertEquals("Next video", vm.uiState.value.provisional?.title)
+
+        vm.startLoading()
+        advanceUntilIdle()
+        assertEquals(listOf("bunny", "sintel"), reads)
+    }
 }

@@ -102,7 +102,31 @@ abstract class NativeActivity : ComponentActivity() {
         suppressNavigationPip(intent)
         val internal = intent.component?.packageName == packageName
         val watch = intent.component?.className == com.hhst.youtubelite.watch.WatchActivity::class.java.name
+        val shorts = intent.component?.className == com.hhst.youtubelite.shorts.ShortsActivity::class.java.name
         val sheet = intent.component?.className == com.hhst.youtubelite.downloader.ui.DownloadSheetActivity::class.java.name
+        // Kick off stream extraction BEFORE synchronous backdrop rendering and Activity launch IPC
+        // so the network request overlaps transition/inflation just like YouTube.
+        if (!ContentRepositories.fixtures(intent)) {
+            if (watch) {
+                val id = intent.getStringExtra(com.hhst.youtubelite.watch.WatchActivity.EXTRA_VIDEO_ID)
+                if (!id.isNullOrBlank()) {
+                    runCatching {
+                        org.koin.java.KoinJavaComponent.getKoin()
+                            .getOrNull<com.hhst.youtubelite.player.engine.PlaybackApi>()
+                            ?.preparePlayback(id)
+                    }
+                }
+            } else if (shorts) {
+                val startItemId = intent.getStringExtra(com.hhst.youtubelite.shorts.ShortsActivity.EXTRA_START_ITEM)
+                if (!startItemId.isNullOrBlank()) {
+                    runCatching {
+                        org.koin.java.KoinJavaComponent.getKoin()
+                            .getOrNull<com.hhst.youtubelite.shorts.data.ShortsMediaPreloader>()
+                            ?.preload(startItemId)
+                    }
+                }
+            }
+        }
         if (watch && this is com.hhst.youtubelite.watch.WatchActivity) {
             // Selecting another recommendation keeps the same watch host and
             // its browse destination; the watch page is never its own backdrop.

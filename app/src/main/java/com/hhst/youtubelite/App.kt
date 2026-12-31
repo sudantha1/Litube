@@ -60,6 +60,12 @@ class App : Application(), Configuration.Provider {
         get<com.hhst.youtubelite.extension.ExtensionManager>().let { prefs ->
             com.hhst.youtubelite.ui.theme.AppAppearance.update(prefs.themeMode())
         }
+        // Index the media byte cache and query MediaCodec capabilities off the main thread
+        // while the user browses so the first video tap never blocks on disk or Binder IPC.
+        Promise.DEFAULT_SCOPE.launch {
+            runCatching { PlayerDataSource.precache(this@App) }
+            runCatching { com.hhst.youtubelite.player.datasource.CodecCapabilities.prewarm() }
+        }
     }
 
     @Synchronized fun startMediaRuntime() {
@@ -81,6 +87,7 @@ class App : Application(), Configuration.Provider {
         WorkManager.getInstance(this)
         Promise.DEFAULT_SCOPE.launch {
             PlayerDataSource.precache(this@App)
+            com.hhst.youtubelite.player.datasource.CodecCapabilities.prewarm()
         }
         Promise.DEFAULT_SCOPE.launch {
             get<DownloadStartupReconciler>().reconcile()

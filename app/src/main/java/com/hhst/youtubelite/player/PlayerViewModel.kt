@@ -161,6 +161,7 @@ class PlayerViewModel(
     private val nextVideo: (suspend (String) -> String?)? = null,
     private val reporting: com.hhst.youtubelite.data.media.PlaybackWatchReporting? = null,
     private val identityChanges: Flow<Long> = com.hhst.youtubelite.data.media.MediaSession.changes.map { it.generation },
+    private val prewarmNext: ((String) -> Unit)? = null,
 ) : ViewModel(), PlayerPlaybackActions {
 
     private val _uiState = MutableStateFlow(PlayerUiState())
@@ -254,6 +255,7 @@ class PlayerViewModel(
     private val sessionTrail = ArrayDeque<String>()
     private var relatedNext: Pair<String, String?>? = null
     private var relatedJob: kotlinx.coroutines.Job? = null
+    private var prewarmedNextKey: Pair<String, String>? = null
 
     init {
         val rememberedResize = if (prefs.isEnabled(PreferenceKeys.REMEMBER_RESIZE_MODE)) {
@@ -318,6 +320,7 @@ class PlayerViewModel(
                 sessionTrail.clear()
                 relatedNext = null
                 relatedJob?.cancel()
+                prewarmedNextKey = null
                 queuedSignature = null
                 refreshNavAvailability()
             }
@@ -469,6 +472,7 @@ class PlayerViewModel(
         }
         maybeSyncQueue(s)
         maybePrefetchRelated(s)
+        maybePrewarmNext(s)
     }
 
     private fun maybeSyncQueue(s: PlaybackSnapshot) {
@@ -1020,7 +1024,21 @@ class PlayerViewModel(
             if (queue.currentOwner() != owner) return@launch
             if (relatedNext?.first != id) relatedNext = id to next
             refreshNavAvailability()
+            maybePrewarmNext(engine.snapshot.value)
         }
+    }
+
+    /** Warms the upcoming Watch/Queue/Playlist video after the current video renders its first frame. */
+    private fun maybePrewarmNext(s: PlaybackSnapshot) {
+        val warm = prewarmNext ?: return
+        val id = s.videoId ?: return
+        if (mediaKind != MediaKind.WATCH || !s.firstFrameRendered || s.isLive || s.ended || isCasting()) return
+        val nextId = nextTarget(id)?.videoId ?: relatedNext?.takeIf { it.first == id }?.second ?: return
+        if (nextId == id) return
+        val key = id to nextId
+        if (prewarmedNextKey == key) return
+        prewarmedNextKey = key
+        warm(nextId)
     }
 
     override fun onNext() = skipToNext()

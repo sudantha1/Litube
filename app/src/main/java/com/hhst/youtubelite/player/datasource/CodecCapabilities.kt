@@ -37,6 +37,13 @@ object CodecCapabilities {
         }
     }
 
+    /** Pre-populates MediaCodec decoder queries off the main thread before first playback. */
+    fun prewarm() {
+        for (mime in listOf(MimeTypes.VIDEO_H264, MimeTypes.VIDEO_VP9, MimeTypes.VIDEO_H265, MimeTypes.VIDEO_AV1)) {
+            decoders(mime)
+        }
+    }
+
     @Synchronized
     private fun decoders(mime: String): List<Decoder>? {
         testDecoders?.let { return it[mime] }

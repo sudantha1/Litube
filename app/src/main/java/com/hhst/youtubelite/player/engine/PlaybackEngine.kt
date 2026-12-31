@@ -262,12 +262,30 @@ class PlaybackEngine(
 ) : PlaybackApi {
 
     private val appContext = context.applicationContext
-    private val trackSelector = DefaultTrackSelector(context)
+    private val bandwidthMeter = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.getSingletonInstance(context)
+    private val trackSelector = DefaultTrackSelector(
+        context,
+        androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection.Factory(
+            ABR_MIN_DURATION_FOR_QUALITY_INCREASE_MS,
+            ABR_MAX_DURATION_FOR_QUALITY_DECREASE_MS,
+            ABR_MIN_DURATION_TO_RETAIN_AFTER_DISCARD_MS,
+            androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection.DEFAULT_BANDWIDTH_FRACTION,
+        ),
+    ).apply {
+        parameters = parameters.buildUpon()
+            .setAllowVideoMixedMimeTypeAdaptiveness(true)
+            .setAllowVideoNonSeamlessAdaptiveness(true)
+            .setAllowAudioMixedMimeTypeAdaptiveness(true)
+            .build()
+    }
 
     private val player: ExoPlayer = ExoPlayer.Builder(context)
         .setRenderersFactory(PlaybackRenderersFactory(context).setEnableDecoderFallback(true))
         .setTrackSelector(trackSelector)
+        .setBandwidthMeter(bandwidthMeter)
         .setLoadControl(defaultLoadControl())
+        .setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
+        .experimentalSetDynamicSchedulingEnabled(true)
         .setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
@@ -286,6 +304,7 @@ class PlaybackEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var playJob: Job? = null
     private var chapterJob: Job? = null
+    private var lateResumeJob: Job? = null
     private var firstMediaReady: CompletableDeferred<Unit>? = null
     private var rebuildJob: Job? = null
     private var fallbackPreparation: Job? = null
@@ -612,7 +631,9 @@ class PlaybackEngine(
                     )
                     if (skipTo != null) {
                         skipSeekInProgress = true
+                        p.setSeekParameters(androidx.media3.exoplayer.SeekParameters.EXACT)
                         p.seekTo(skipTo)
+                        p.setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
                     }
                 }
             }
@@ -688,6 +709,8 @@ class PlaybackEngine(
     private fun nextPlaybackGeneration(): Long {
         chapterJob?.cancel()
         chapterJob = null
+        lateResumeJob?.cancel()
+        lateResumeJob = null
         return playbackGeneration.incrementAndGet()
     }
 
@@ -703,10 +726,12 @@ class PlaybackEngine(
         startPositionMs: Long? = null,
     ) {
         val generation = playbackGeneration.get()
-        val reportingGeneration = com.hhst.youtubelite.data.media.MediaSession.snapshot().generation
+        val sessionSnapshot = com.hhst.youtubelite.data.media.MediaSession.snapshot()
+        val reportingGeneration = sessionSnapshot.generation
         val context = beginDiagnostics(videoId, generation)
         val preparing = AppLog.operation(AppLog.Category.PLAYER, "prepare", context.child(), mapOf("reextract" to reExtract))
-        val remoteResume = if (startPositionMs == null && prefs.isEnabled(PreferenceKeys.REMEMBER_LAST_POSITION) &&
+        val remoteResume = if (startPositionMs == null && sessionSnapshot.signedIn &&
+            prefs.isEnabled(PreferenceKeys.REMEMBER_LAST_POSITION) &&
             !com.hhst.youtubelite.data.media.MediaSession.privateBrowsing()) {
             remoteResumePosition?.let { load -> scope.async {
                 try {
@@ -719,6 +744,7 @@ class PlaybackEngine(
                 }
             } }
         } else null
+        var handoffRemoteResume = false
         if (videoId != _snapshot.value.videoId) {
             audioPreference = null
             pinnedQuality = rememberedQuality()
@@ -762,14 +788,14 @@ class PlaybackEngine(
         try {
             val extraction = if (reExtract) extractor.extractFresh(videoId, diagnosticContext = context)
                 else extractor.extract(videoId, demand = playbackDemand(), diagnosticContext = context)
-            val stream = withContext(Dispatchers.IO) { extraction.stream.await() }
-            val metadata = withContext(Dispatchers.IO) { extraction.metadata.await() }
+            val stream = extraction.stream.await()
+            val metadata = extraction.metadata.await()
             coroutineContext.ensureActive()
             if (!stillCurrent(generation)) return
 
             muxedFallbackActive = false
             AppLog.event(AppLog.Category.PLAYER, "extraction_complete", mapOf("format_count" to stream.formats.size, "has_hls" to !stream.hlsUrl.isNullOrBlank(), "has_dash" to !stream.dashUrl.isNullOrBlank()), context = context)
-            val source = withContext(Dispatchers.IO) { resolveSource(stream, metadata, context) }
+            val source = withContext(Dispatchers.Default) { resolveSource(stream, metadata, context) }
             coroutineContext.ensureActive()
             if (!stillCurrent(generation)) return
             currentStream = stream
@@ -787,8 +813,8 @@ class PlaybackEngine(
 
             val durationMs = metadata.duration * 1000L
             // A settled account read still wins, but an in-flight one must never hold the
-            // source: the read started at load begin, so waiting the full three seconds here
-            // would delay a cached/fast extraction behind the network instead of overlapping it.
+            // source for long: keep a short grace window, then apply a late resume if it lands
+            // before playback moves past the intro.
             val remoteMs = remoteResume?.let { withTimeoutOrNull(REMOTE_RESUME_GRACE_MS) { it.await() } }?.takeIf {
                 !metadata.isLive && reportingGeneration == com.hhst.youtubelite.data.media.MediaSession.snapshot().generation
             }
@@ -810,6 +836,24 @@ class PlaybackEngine(
             mediaPrepares.incrementAndGet()
             player.prepare()
             attachedGeneration = generation
+            if (remoteResume != null && remoteMs == null && remoteResume.isActive && !metadata.isLive && startMs == 0L) {
+                handoffRemoteResume = true
+                val startEpoch = discontinuityEpoch.get()
+                lateResumeJob = scope.launch {
+                    try {
+                        val late = withTimeoutOrNull(1_500) { remoteResume.await() } ?: return@launch
+                        if (!stillCurrent(generation) || attachedGeneration != generation) return@launch
+                        if (reportingGeneration != com.hhst.youtubelite.data.media.MediaSession.snapshot().generation) return@launch
+                        if (discontinuityEpoch.get() != startEpoch || castPlayer != null) return@launch
+                        val target = PlaybackProgress.resolveStartMs(null, 0L, durationMs, late)
+                        if (target > PlaybackProgress.SAFE_ZONE_MS && player.currentPosition < 3_000L) {
+                            player.seekTo(target)
+                        }
+                    } finally {
+                        remoteResume.cancel()
+                    }
+                }
+            }
             // System media card / AVRCP read the session player's metadata;
             // PlaybackService.refresh() mirrors it into the notification too.
             // Player.mediaMetadata is read-only — title/author ride on the
@@ -871,7 +915,7 @@ class PlaybackEngine(
             chapterJob = scope.launch {
                 if (withTimeoutOrNull(15_000) { mediaReady.await(); true } != true) return@launch
                 val chapters = try {
-                    withContext(Dispatchers.IO) { extraction.chapters.await().chapters }
+                    extraction.chapters.await().chapters
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -912,7 +956,7 @@ class PlaybackEngine(
                 failureReport = report,
             )
         } finally {
-            remoteResume?.cancel()
+            if (!handoffRemoteResume) remoteResume?.cancel()
             preparing.finish(DiagnosticOutcome.SUPERSEDED, "generation_replaced")
         }
     }
@@ -2400,8 +2444,11 @@ class PlaybackEngine(
         private const val KEY_SHORTS_LOOP_MODE = "player:shorts_loop_mode"
         private const val KEY_SUBTITLE = "player:subtitle_language"
         /** How long a still-running account resume read may delay source submission. */
-        private const val REMOTE_RESUME_GRACE_MS = 600L
+        private const val REMOTE_RESUME_GRACE_MS = 200L
         private const val KEY_SUBTITLE_OFF = "player:subtitle_off"
+        private const val ABR_MIN_DURATION_FOR_QUALITY_INCREASE_MS = 4_000
+        private const val ABR_MAX_DURATION_FOR_QUALITY_DECREASE_MS = 10_000
+        private const val ABR_MIN_DURATION_TO_RETAIN_AFTER_DISCARD_MS = 10_000
     }
 }
 
@@ -2409,10 +2456,15 @@ class PlaybackEngine(
 internal fun mediaBufferBudgetBytes(maxHeapBytes: Long): Int =
     (maxHeapBytes / 8).coerceIn(16L * 1024 * 1024, 64L * 1024 * 1024).toInt()
 
-/** Keep the time windows, but let the byte budget stop high-bitrate read-ahead. */
+/**
+ * YouTube-tuned buffer policy: 250 ms startup threshold for instant first-frame/seek,
+ * 1.5 s rebuffer recovery, 15 s keyframe-aligned back buffer for instant -10 s rewinds,
+ * and a heap-scaled byte ceiling so high-bitrate streams cannot OOM.
+ */
 @UnstableApi
 internal fun defaultLoadControl(): DefaultLoadControl = DefaultLoadControl.Builder()
-    .setBufferDurationsMs(50_000, 60_000, 500, 4_000)
+    .setBufferDurationsMs(30_000, 60_000, 250, 1_500)
+    .setBackBuffer(15_000, true)
     .setTargetBufferBytes(mediaBufferBudgetBytes(Runtime.getRuntime().maxMemory()))
     .setPrioritizeTimeOverSizeThresholds(false)
     .build()

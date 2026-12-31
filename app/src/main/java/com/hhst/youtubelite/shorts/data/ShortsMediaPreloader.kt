@@ -64,32 +64,76 @@ class ShortsMediaPreloader(
     private val lock = Any()
     private var job: Job? = null
     @Volatile private var target: String? = null
+    @Volatile private var targetQueue: List<String> = emptyList()
     private val warmed = object : LinkedHashMap<String, Long>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > MAX_WARMED
     }
 
     override fun preload(videoId: String?) {
         val id = videoId?.let(VideoId::parse) ?: run { cancel(); return }
+        preloadQueue(listOf(id))
+    }
+
+    /** Warms up to [MAX_LOOKAHEAD] upcoming videos sequentially without competing with each other. */
+    override fun preloadQueue(videoIds: List<String>) {
+        val ids = videoIds.mapNotNull(VideoId::parse).distinct().take(MAX_LOOKAHEAD)
+        if (ids.isEmpty()) {
+            cancel()
+            return
+        }
         synchronized(lock) {
-            if (id == target && (job?.isActive == true || warmed[id]?.let { it > 0 } == true)) return
-            if (target != null && target != id) AppLog.detail(
+            val allWarmed = ids.all { (warmed[it] ?: 0L) > 0L }
+            if (ids == targetQueue && (job?.isActive == true || allWarmed)) return
+            if (target != null && target !in ids) AppLog.detail(
                 AppLog.Category.PLAYER, "shorts_prefetch_retarget",
-                mapOf("video_id" to id, "superseded" to true))
+                mapOf("video_id" to ids.first(), "superseded" to true))
             job?.cancel()
-            target = id
-            val demand = demandFor(id)
-            job = scope.launch { run(id, demand) }
+            targetQueue = ids
+            target = ids.first()
+            val demands = ids.associateWith { demandFor(it) }
+            job = scope.launch { runQueue(ids, demands) }
         }
     }
 
+    /**
+     * Appends a background speculative target (e.g. Shorts tab entry) without cancelling an
+     * already running Home feed video card warm-up.
+     */
+    fun enqueueIfIdle(videoId: String?) {
+        val id = videoId?.let(VideoId::parse) ?: return
+        synchronized(lock) {
+            if ((warmed[id] ?: 0L) > 0L) return
+            if (job?.isActive == true && target != null) {
+                if (id in targetQueue) return
+                val combined = (targetQueue + id).distinct().take(MAX_LOOKAHEAD)
+                if (combined == targetQueue) return
+                // Append only if a second slot is available; active target stays untouched.
+                val currentActive = target
+                val pending = combined.filter { it != currentActive && (warmed[it] ?: 0L) <= 0L }
+                if (pending.isEmpty()) return
+                targetQueue = combined
+                val previousJob = job
+                val demands = pending.associateWith { demandFor(it) }
+                job = scope.launch {
+                    previousJob?.join()
+                    runQueue(pending, demands)
+                }
+                return
+            }
+        }
+        preloadQueue(listOf(id))
+    }
+
     override fun select(videoId: String) {
+        val id = VideoId.parse(videoId) ?: videoId
         synchronized(lock) {
             // Keep matching work until the engine claims it. PlaybackClaim then makes
             // byte warming yield while the player reuses the extraction and cached spans.
-            if (target == videoId) return
+            if (target == id || id in targetQueue) return
             job?.cancel()
             job = null
             target = null
+            targetQueue = emptyList()
         }
     }
 
@@ -100,7 +144,17 @@ class ShortsMediaPreloader(
             job?.cancel()
             job = null
             target = null
+            targetQueue = emptyList()
             warmed.clear()
+        }
+    }
+
+    private suspend fun runQueue(ids: List<String>, demands: Map<String, PlaybackDemand?>) {
+        for (id in ids) {
+            coroutineContext.ensureActive()
+            if (synchronized(lock) { (warmed[id] ?: 0L) > 0L }) continue
+            target = id
+            run(id, demands[id])
         }
     }
 
@@ -200,7 +254,7 @@ class ShortsMediaPreloader(
         // Use playback's decoder-aware selector and shared bandwidth estimate. Highest height /
         // bitrate alone can warm another codec or frame rate, leaving the first frame cold.
         val maxHeight = demand?.height?.takeIf { it > 0 } ?: Int.MAX_VALUE
-        val parameters = TrackSelectionParameters.Builder(context).apply {
+        val parameters = TrackSelectionParameters.DEFAULT.buildUpon().apply {
             if (maxHeight != Int.MAX_VALUE) {
                 setMinVideoSize(0, maxHeight)
                 setMaxVideoSize(Int.MAX_VALUE, maxHeight)
@@ -259,7 +313,7 @@ class ShortsMediaPreloader(
         val audios = StreamSelection.preferPlayable(
             StreamSelection.audioCandidates(candidates.filter { it.audioOnly && it.hasDashRanges }), false)
         val pool = StreamSelection.filterBest(videos)
-        val parameters = TrackSelectionParameters.Builder(context).apply {
+        val parameters = TrackSelectionParameters.DEFAULT.buildUpon().apply {
             demand?.height?.takeIf { it > 0 }?.let {
                 setMinVideoSize(0, it); setMaxVideoSize(Int.MAX_VALUE, it)
             }
@@ -329,7 +383,7 @@ class ShortsMediaPreloader(
         } finally {
             runCatching { source.close() }
             if (written > 0) synchronized(lock) {
-                if (target == videoId) warmed[videoId] = (warmed[videoId] ?: 0L) + written
+                if (target == videoId || videoId in targetQueue) warmed[videoId] = (warmed[videoId] ?: 0L) + written
             }
         }
         return written
@@ -379,6 +433,7 @@ class ShortsMediaPreloader(
         const val PLAYLIST_LIMIT_BYTES = com.hhst.youtubelite.player.datasource.VodManifestCache.MAX_DOCUMENT_BYTES
         const val HLS_MAX_SEGMENTS = 2
         const val MAX_WARMED = 8
+        const val MAX_LOOKAHEAD = 2
 
         /** Mirrors the resolver's startup pick over HLS variants. */
         internal fun pickHlsVariant(

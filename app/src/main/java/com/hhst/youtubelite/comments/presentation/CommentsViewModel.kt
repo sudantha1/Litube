@@ -139,8 +139,10 @@ class CommentsViewModel(
         load()
     }
 
-    fun selectVideo(id: String) {
+    fun selectVideo(id: String, deferLoad: Boolean = false) {
         if (target == CommentTarget.Video(id)) return
+        loadJob?.cancel()
+        pageJob?.cancel()
         actionJob?.cancel()
         target = CommentTarget.Video(id)
         videoId = id
@@ -154,7 +156,11 @@ class CommentsViewModel(
         _state.value = CommentsUiState(videoId = id, target = target,
             supportedMenuActions = actions?.supportedMenuActions ?: CommentMenuAction.entries.toSet())
         persistOverlay(CommentsOverlay.None)
-        load()
+        if (deferLoad) {
+            loadsEnabled = false
+        } else {
+            load()
+        }
     }
 
     fun refreshSession() {

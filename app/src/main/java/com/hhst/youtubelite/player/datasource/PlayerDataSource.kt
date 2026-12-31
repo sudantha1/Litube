@@ -108,11 +108,30 @@ class PlayerDataSource private constructor(
         }
 
         fun create(context: Context, http: OkHttpClient, plans: YoutubeMediaRequests? = null): PlayerDataSource {
-            val ytDashUpstream = youtubeFactory(http, range = true, rn = true).setMediaRequests(plans)
-            val ytProgressiveUpstream = youtubeFactory(http, range = false, rn = true).setMediaRequests(plans)
-            val liveUpstream = youtubeFactory(http, range = false, rn = false).setMediaRequests(plans)
-                .setConnectTimeoutMs(30_000)
-                .setReadTimeoutMs(45_000)
+            val sharedMediaHttp = http.newBuilder()
+                .connectTimeout(30_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .readTimeout(30_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .callTimeout(0L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .apply {
+                    plans?.let {
+                        followRedirects(false)
+                        followSslRedirects(false)
+                        addInterceptor(it.interceptor())
+                    }
+                }
+                .build()
+            val sharedLiveHttp = sharedMediaHttp.newBuilder()
+                .readTimeout(45_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .build()
+            val rangeStreamPool = SequentialRangeStreamPool()
+
+            val ytDashUpstream = youtubeFactory(sharedMediaHttp, range = true, rn = true, preconfigured = true)
+                .setMediaRequests(plans)
+                .setSequentialRangePool(rangeStreamPool)
+            val ytProgressiveUpstream = youtubeFactory(sharedMediaHttp, range = false, rn = true, preconfigured = true)
+                .setMediaRequests(plans)
+            val liveUpstream = youtubeFactory(sharedLiveHttp, range = false, rn = false, preconfigured = true)
+                .setMediaRequests(plans)
 
             val ytDash = maybeCache(context, ytDashUpstream)
             val ytProgressive = maybeCache(context, ytProgressiveUpstream)
@@ -120,26 +139,33 @@ class PlayerDataSource private constructor(
             return PlayerDataSource(
                 ytDash = ytDash,
                 ytProgressive = ytProgressive,
-                ytLiveProgressive = youtubeFactory(http, range = false, rn = true).setMediaRequests(plans),
+                ytLiveProgressive = youtubeFactory(sharedMediaHttp, range = false, rn = true, preconfigured = true)
+                    .setMediaRequests(plans),
                 live = liveUpstream,
-                manifestFactory = { plan -> youtubeFactory(http, range = false, rn = false).setMediaRequests(plans, plan) },
+                manifestFactory = { plan ->
+                    youtubeFactory(sharedMediaHttp, range = false, rn = false, preconfigured = true)
+                        .setMediaRequests(plans, plan)
+                },
                 formatFactory = { formats, dash, cached, slow ->
                     val byUrl = formats.associateBy { it.url }
-                    val upstream = youtubeFactory(http, range = dash, rn = false).setMediaRequests(plans)
+                    val upstream = youtubeFactory(sharedMediaHttp, range = dash, rn = false, preconfigured = true)
+                        .setMediaRequests(plans)
                         .setPlanResolver { url -> byUrl[url]?.requestPlan }
                         .setSlowInitialReadListener(slow.takeIf { dash })
+                        .setSequentialRangePool(if (dash) rangeStreamPool else null)
                     if (!cached) upstream else maybeCache(context, upstream, CacheKeyFactory { spec ->
                         byUrl[spec.uri.toString()]?.let(YoutubePlaybackCacheKey::of)
                             ?: VIDEO_PLAYBACK_CACHE_KEY.buildCacheKey(spec)
                     })
                 },
                 hlsFactory = { plan ->
-                    val upstream = youtubeFactory(http, range = false, rn = false).setMediaRequests(plans, plan)
+                    val upstream = youtubeFactory(sharedMediaHttp, range = false, rn = false, preconfigured = true)
+                        .setMediaRequests(plans, plan)
                     val current = { plans?.isCurrent(plan) != false }
                     val playlist = manifests.factory(plan.session.key, plan.expiresAtMillis, current, upstream)
                     // Exact signed URL and session identity prove only this segment.
                     // Hash cache keys so media credentials never enter the disk index.
-                    val media = hlsMediaCache(context, http, plans, plan)
+                    val media = hlsMediaCache(context, sharedMediaHttp, plans, plan)
                     HlsDataSourceFactory { type ->
                         if (type == C.DATA_TYPE_MANIFEST) playlist.createDataSource()
                         else if (type == C.DATA_TYPE_MEDIA || type == C.DATA_TYPE_MEDIA_INITIALIZATION) {
@@ -148,7 +174,7 @@ class PlayerDataSource private constructor(
                     }
                 },
                 hlsMediaFactory = { plan ->
-                    hlsMediaCache(context, http, plans, plan).createDataSource() as CacheDataSource
+                    hlsMediaCache(context, sharedMediaHttp, plans, plan).createDataSource() as CacheDataSource
                 },
             )
         }
@@ -157,10 +183,16 @@ class PlayerDataSource private constructor(
             http: OkHttpClient,
             range: Boolean,
             rn: Boolean,
+            preconfigured: Boolean = false,
         ): YoutubeHttpDataSource.Factory =
             YoutubeHttpDataSource.Factory(http, Constants.userAgent())
-                .setConnectTimeoutMs(30_000)
-                .setReadTimeoutMs(30_000)
+                .setPreconfiguredCallFactory(preconfigured)
+                .apply {
+                    if (!preconfigured) {
+                        setConnectTimeoutMs(30_000)
+                        setReadTimeoutMs(30_000)
+                    }
+                }
                 .setRangeParameterEnabled(range)
                 .setRnParameterEnabled(rn)
 
@@ -170,7 +202,7 @@ class PlayerDataSource private constructor(
             plans: YoutubeMediaRequests?,
             plan: MediaRequestPlan,
         ): CacheDataSource.Factory {
-            val upstream = youtubeFactory(http, range = false, rn = false).setMediaRequests(plans, plan)
+            val upstream = youtubeFactory(http, range = false, rn = false, preconfigured = true).setMediaRequests(plans, plan)
             return maybeCache(context, upstream, CacheKeyFactory { spec ->
                 "hls:v1:" + MessageDigest.getInstance("SHA-256")
                     .digest("${plan.session.key}:${spec.uri}".toByteArray()).hexString()
